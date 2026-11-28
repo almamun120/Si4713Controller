@@ -1,0 +1,88 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  app:
+    name: Build Windows app
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - uses: nuget/setup-nuget@v2
+      - name: Restore NuGet packages
+        run: nuget restore Si4713Controller/packages.config -PackagesDirectory packages
+      - name: Build (Release)
+        run: msbuild Si4713Controller/Si4713Controller.csproj /p:Configuration=Release /m
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Get-ChildItem "Si4713Controller/bin/Release" -Exclude *.pdb,*.xml | Compress-Archive -DestinationPath "dist/Si4713Controller-win.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-app
+          path: dist/Si4713Controller-win.zip
+
+  firmware:
+    name: Firmware (${{ matrix.board.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        board:
+          - { name: uno,  fqbn: "arduino:avr:uno" }
+          - { name: nano, fqbn: "arduino:avr:nano:cpu=atmega328" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install AVR core and libraries
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr
+          arduino-cli lib install "IRremote@4.7.1" "Adafruit Si4713 Library@1.2.4" "Adafruit BusIO@1.17.4"
+      - name: Compile
+        run: |
+          arduino-cli compile --fqbn "${{ matrix.board.fqbn }}" \
+            --output-dir "build/${{ matrix.board.name }}" firmware/Si4713Controller_Firmware
+      - name: Rename hex
+        run: cp "build/${{ matrix.board.name }}/Si4713Controller_Firmware.ino.hex" "Si4713Controller_Firmware-${{ matrix.board.name }}.hex"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.board.name }}
+          path: "*.hex"
+
+  tools:
+    name: Check helper scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Python syntax check
+        run: python -m py_compile tools/*.py
+      - name: JavaScript syntax check
+        run: node --check tools/youtube_rds_watcher.js
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [app, firmware]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
